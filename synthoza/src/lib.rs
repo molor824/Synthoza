@@ -1,54 +1,49 @@
+use crate::ui::WaveType;
+use nice_plug::editor::dpi::LogicalSize;
 use nice_plug::{
-    formatters::{
-        s2v_f32_gain_to_db, s2v_f32_hz_then_khz, v2s_f32_gain_to_db, v2s_f32_hz_then_khz,
-    },
     midi::Key,
     prelude::*,
-    util::{db_to_gain, db_to_gain_fast, midi_key_to_freq},
+    util::{db_to_gain_fast, midi_key_to_freq},
 };
+use nice_plug_iced::iced::{PollSubNotifier, Theme};
+use nice_plug_iced::{
+    IcedEditor, IcedEditorState, IcedNiceSettings, application, create_iced_editor,
+};
+use std::sync::RwLock;
+use std::sync::atomic::Ordering;
 use std::{f32::consts, sync::Arc};
 
 mod ui;
 
+const MIN_SIZE: LogicalSize<f32> = LogicalSize::new(300.0, 400.0);
+const RESIZE_HINT: ResizeHint = ResizeHint::resizable().with_min_logical_size(MIN_SIZE);
+
 pub struct MainPlugin {
     params: Arc<PluginParams>,
+    editor_state: Arc<IcedEditorState>,
+    shared_state: SharedState,
+    notifier: PollSubNotifier,
     sample_rate: f32,
     phase: f32,
     midi_key_num: u8,
     midi_note_freq: f32,
-    midi_note_gain: Smoother<f32>,
+    midi_note_gain: f32,
 }
 
 #[derive(Debug, Params)]
-struct PluginParams {
-    #[id = "gain"]
-    pub gain: FloatParam,
-    #[id = "freq"]
-    pub frequency: FloatParam,
-    #[id = "usemid"]
-    pub use_midi: BoolParam,
+struct PluginParams {}
+
+struct SharedState {
+    pub gain: Arc<AtomicF32>,
+    pub duty_cycle: Arc<AtomicF32>,
+    pub wave_type: Arc<RwLock<WaveType>>,
 }
-impl Default for PluginParams {
-    fn default() -> Self {
+impl SharedState {
+    pub fn new() -> Self {
         Self {
-            gain: FloatParam::new("Gain", db_to_gain(0.0), FloatRange::gain_range(-30.0, 30.0))
-                .with_smoother(SmoothingStyle::Logarithmic(50.0))
-                .with_unit(" dB")
-                .with_value_to_string(v2s_f32_gain_to_db(2))
-                .with_string_to_value(s2v_f32_gain_to_db()),
-            frequency: FloatParam::new(
-                "Freq",
-                420.0,
-                FloatRange::Skewed {
-                    min: 1.0,
-                    max: 20000.0,
-                    factor: FloatRange::skew_factor(-2.0),
-                },
-            )
-            .with_smoother(SmoothingStyle::Linear(10.0))
-            .with_value_to_string(v2s_f32_hz_then_khz(0))
-            .with_string_to_value(s2v_f32_hz_then_khz()),
-            use_midi: BoolParam::new("Use MIDI", false),
+            gain: Arc::new(AtomicF32::new(0.0)),
+            duty_cycle: Arc::new(AtomicF32::new(0.5)),
+            wave_type: Arc::new(RwLock::new(WaveType::Sine)),
         }
     }
 }
@@ -56,26 +51,39 @@ impl Default for PluginParams {
 impl Default for MainPlugin {
     fn default() -> Self {
         Self {
-            params: Arc::new(PluginParams::default()),
+            params: Arc::new(PluginParams {}),
+            shared_state: SharedState::new(),
+            editor_state: IcedEditorState::from_size(LogicalSize::new(800, 600), 1.0),
+            notifier: PollSubNotifier::new(),
             sample_rate: 1.0,
             phase: 0.0,
             midi_key_num: 0,
             midi_note_freq: 1.0,
-            midi_note_gain: Smoother::new(SmoothingStyle::Linear(5.0)),
+            midi_note_gain: 0.0,
         }
     }
 }
 
 impl MainPlugin {
     fn calculate_sine(&mut self, frequency: f32) -> f32 {
-        let phase_delta = frequency / self.sample_rate;
         let sine = (self.phase * consts::TAU).sin();
-        self.phase += phase_delta;
-        if self.phase >= 1.0 {
-            self.phase -= 1.0;
-        }
-
+        self.phase = (self.phase + frequency / self.sample_rate) % 1.0;
         sine
+    }
+    fn calculate_pulse(&mut self, frequency: f32, duty_cycle: f32) -> f32 {
+        let pulse = if self.phase <= duty_cycle { 1.0 } else { -1.0 };
+        self.phase = (self.phase + frequency / self.sample_rate) % 1.0;
+        pulse
+    }
+    fn calculate_triangle(&mut self, frequency: f32, duty_cycle: f32) -> f32 {
+        let triangle = if self.phase <= duty_cycle {
+            self.phase / duty_cycle
+        } else {
+            (1.0 - self.phase) / (1.0 - duty_cycle)
+        } * 2.0
+            - 1.0;
+        self.phase = (self.phase + frequency / self.sample_rate) % 1.0;
+        triangle
     }
 }
 
@@ -102,7 +110,7 @@ impl Plugin for MainPlugin {
     const MIDI_INPUT: MidiConfig = MidiConfig::Basic;
     const SAMPLE_ACCURATE_AUTOMATION: bool = true;
 
-    type Editor = ();
+    type Editor = IcedEditor;
     type SysExMessage = ();
     type BackgroundTask = ();
 
@@ -124,7 +132,27 @@ impl Plugin for MainPlugin {
         self.phase = 0.0;
         self.midi_key_num = 0;
         self.midi_note_freq = 1.0;
-        self.midi_note_gain.reset(0.0);
+        self.midi_note_gain = 0.0;
+    }
+
+    fn editor(&mut self, _async_executor: AsyncExecutor<Self>) -> Option<Self::Editor> {
+        create_iced_editor(
+            self.editor_state.clone(),
+            ui::PState::new(&self.shared_state),
+            self.notifier.clone(),
+            IcedNiceSettings::new().with_resize_hint(RESIZE_HINT),
+            |editor_state, nice_ctx| {
+                Ok(application(
+                    editor_state,
+                    nice_ctx,
+                    ui::Ui::new,
+                    ui::Ui::update,
+                    ui::Ui::view,
+                )
+                .theme(|_: &ui::Ui| Some(Theme::Dark))
+                .run())
+            },
+        )
     }
 
     fn process(
@@ -136,39 +164,41 @@ impl Plugin for MainPlugin {
         let mut next_event = context.next_event();
 
         for (sample_id, channel_samples) in buffer.iter_samples().enumerate() {
-            let gain = self.params.gain.smoothed.next();
-            let sine = if self.params.use_midi.value() {
-                while let Some(event) = next_event {
-                    if event.timing() > sample_id as u32 {
-                        break;
-                    }
-
-                    match event {
-                        NoteEvent::NoteOn { key, velocity, .. } => {
-                            self.midi_key_num = key.number_or_middle_c();
-                            self.midi_note_freq = midi_key_to_freq(self.midi_key_num);
-                            self.midi_note_gain.set_target(self.sample_rate, velocity);
-                        }
-                        NoteEvent::NoteOff { key, .. } if key == Key::Number(self.midi_key_num) => {
-                            self.midi_note_gain.set_target(self.sample_rate, 0.0);
-                        }
-                        NoteEvent::PolyPressure { key, pressure, .. }
-                            if key == Key::Number(self.midi_key_num) =>
-                        {
-                            self.midi_note_gain.set_target(self.sample_rate, pressure);
-                        }
-                        _ => {}
-                    }
-                    next_event = context.next_event();
+            while let Some(event) = next_event {
+                if event.timing() > sample_id as u32 {
+                    break;
                 }
-                self.calculate_sine(self.midi_note_freq) * self.midi_note_gain.next()
-            } else {
-                let frequency = self.params.frequency.smoothed.next();
-                self.calculate_sine(frequency)
-            };
 
+                match event {
+                    NoteEvent::NoteOn { key, velocity, .. } => {
+                        self.midi_key_num = key.number_or_middle_c();
+                        self.midi_note_freq = midi_key_to_freq(self.midi_key_num);
+                        self.midi_note_gain = velocity;
+                    }
+                    NoteEvent::NoteOff { key, .. } if key == Key::Number(self.midi_key_num) => {
+                        self.midi_note_gain = 0.0;
+                    }
+                    NoteEvent::PolyPressure { key, pressure, .. }
+                        if key == Key::Number(self.midi_key_num) =>
+                    {
+                        self.midi_note_gain = pressure;
+                    }
+                    _ => {}
+                }
+                next_event = context.next_event();
+            }
+
+            let gain = self.shared_state.gain.load(Ordering::Relaxed);
+            let duty_cycle = self.shared_state.duty_cycle.load(Ordering::Relaxed);
+            let wave_type = *self.shared_state.wave_type.read().unwrap();
+            let wave = match wave_type {
+                WaveType::Sine => self.calculate_sine(self.midi_note_freq),
+                WaveType::Triangle => self.calculate_triangle(self.midi_note_freq, duty_cycle),
+                WaveType::Pulse => self.calculate_pulse(self.midi_note_freq, duty_cycle),
+            } * self.midi_note_gain
+                * db_to_gain_fast(gain);
             for sample in channel_samples {
-                *sample = sine * db_to_gain_fast(gain);
+                *sample = wave;
             }
         }
 
