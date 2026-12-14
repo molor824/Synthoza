@@ -1,7 +1,6 @@
 use crate::ui::WaveType;
 use nice_plug::editor::dpi::LogicalSize;
 use nice_plug::{
-    midi::Key,
     prelude::*,
     util::{db_to_gain_fast, midi_key_to_freq},
 };
@@ -24,10 +23,7 @@ pub struct MainPlugin {
     shared_state: SharedState,
     notifier: PollSubNotifier,
     sample_rate: f32,
-    phase: f32,
-    midi_key_num: u8,
-    midi_note_freq: f32,
-    midi_note_gain: f32,
+    midi_keys: Box<[(f32, f32, f32)]>, // key - (frequency, gain, phase)
 }
 
 #[derive(Debug, Params)]
@@ -56,34 +52,50 @@ impl Default for MainPlugin {
             editor_state: IcedEditorState::from_size(LogicalSize::new(800, 600), 1.0),
             notifier: PollSubNotifier::new(),
             sample_rate: 1.0,
-            phase: 0.0,
-            midi_key_num: 0,
-            midi_note_freq: 1.0,
-            midi_note_gain: 0.0,
+            midi_keys: Box::from([Default::default(); 256]),
         }
     }
 }
 
 impl MainPlugin {
-    fn calculate_sine(&mut self, frequency: f32) -> f32 {
-        let sine = (self.phase * consts::TAU).sin();
-        self.phase = (self.phase + frequency / self.sample_rate) % 1.0;
-        sine
+    fn calculate_sine(&mut self) -> f32 {
+        let mut wave = 0.0;
+        for (freq, gain, phase) in self.midi_keys.iter_mut() {
+            if *gain == 0.0 {
+                continue;
+            }
+            wave += (*phase * consts::TAU).sin() * *gain;
+            *phase = (*phase + *freq / self.sample_rate) % 1.0;
+        }
+        wave
     }
-    fn calculate_pulse(&mut self, frequency: f32, duty_cycle: f32) -> f32 {
-        let pulse = if self.phase <= duty_cycle { 1.0 } else { -1.0 };
-        self.phase = (self.phase + frequency / self.sample_rate) % 1.0;
-        pulse
+    fn calculate_pulse(&mut self, duty_cycle: f32) -> f32 {
+        let mut wave = 0.0;
+        for (freq, gain, phase) in self.midi_keys.iter_mut() {
+            if *gain == 0.0 {
+                continue;
+            }
+            wave += if *phase <= duty_cycle { 1.0 } else { -1.0 } * *gain;
+            *phase = (*phase + *freq / self.sample_rate) % 1.0;
+        }
+        wave
     }
-    fn calculate_triangle(&mut self, frequency: f32, duty_cycle: f32) -> f32 {
-        let triangle = if self.phase <= duty_cycle {
-            self.phase / duty_cycle
-        } else {
-            (1.0 - self.phase) / (1.0 - duty_cycle)
-        } * 2.0
-            - 1.0;
-        self.phase = (self.phase + frequency / self.sample_rate) % 1.0;
-        triangle
+    fn calculate_triangle(&mut self, duty_cycle: f32) -> f32 {
+        let mut wave = 0.0;
+        for (freq, gain, phase) in self.midi_keys.iter_mut() {
+            if *gain == 0.0 {
+                continue;
+            }
+            wave += (if *phase <= duty_cycle {
+                *phase / duty_cycle
+            } else {
+                (1.0 - *phase) / (1.0 - duty_cycle)
+            } * 2.0
+                - 1.0)
+                * *gain;
+            *phase = (*phase + *freq / self.sample_rate) % 1.0;
+        }
+        wave
     }
 }
 
@@ -129,10 +141,9 @@ impl Plugin for MainPlugin {
     }
 
     fn reset(&mut self) {
-        self.phase = 0.0;
-        self.midi_key_num = 0;
-        self.midi_note_freq = 1.0;
-        self.midi_note_gain = 0.0;
+        for tuple in self.midi_keys.iter_mut() {
+            *tuple = Default::default();
+        }
     }
 
     fn editor(&mut self, _async_executor: AsyncExecutor<Self>) -> Option<Self::Editor> {
@@ -171,17 +182,14 @@ impl Plugin for MainPlugin {
 
                 match event {
                     NoteEvent::NoteOn { key, velocity, .. } => {
-                        self.midi_key_num = key.number_or_middle_c();
-                        self.midi_note_freq = midi_key_to_freq(self.midi_key_num);
-                        self.midi_note_gain = velocity;
+                        let key = key.number_or_middle_c();
+                        self.midi_keys[key as usize] = (midi_key_to_freq(key), velocity, 0.0);
                     }
-                    NoteEvent::NoteOff { key, .. } if key == Key::Number(self.midi_key_num) => {
-                        self.midi_note_gain = 0.0;
+                    NoteEvent::NoteOff { key, .. } => {
+                        self.midi_keys[key.number_or_middle_c() as usize] = Default::default();
                     }
-                    NoteEvent::PolyPressure { key, pressure, .. }
-                        if key == Key::Number(self.midi_key_num) =>
-                    {
-                        self.midi_note_gain = pressure;
+                    NoteEvent::PolyPressure { key, pressure, .. } => {
+                        self.midi_keys[key.number_or_middle_c() as usize].1 = pressure;
                     }
                     _ => {}
                 }
@@ -192,11 +200,11 @@ impl Plugin for MainPlugin {
             let duty_cycle = self.shared_state.duty_cycle.load(Ordering::Relaxed);
             let wave_type = *self.shared_state.wave_type.read().unwrap();
             let wave = match wave_type {
-                WaveType::Sine => self.calculate_sine(self.midi_note_freq),
-                WaveType::Triangle => self.calculate_triangle(self.midi_note_freq, duty_cycle),
-                WaveType::Pulse => self.calculate_pulse(self.midi_note_freq, duty_cycle),
-            } * self.midi_note_gain
-                * db_to_gain_fast(gain);
+                WaveType::Sine => self.calculate_sine(),
+                WaveType::Triangle => self.calculate_triangle(duty_cycle),
+                WaveType::Pulse => self.calculate_pulse(duty_cycle),
+            } * db_to_gain_fast(gain);
+
             for sample in channel_samples {
                 *sample = wave;
             }
