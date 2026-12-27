@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+luajit = "0.1.1"
 nice-plug = { version = "0.4.2", features = ["assert_process_allocs", "standalone"] }
 nice-plug-iced = "0.5.0"
 

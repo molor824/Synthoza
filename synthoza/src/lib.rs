@@ -1,4 +1,3 @@
-use crate::ui::WaveType;
 use nice_plug::editor::dpi::LogicalSize;
 use nice_plug::{
     prelude::*,
@@ -29,18 +28,10 @@ pub struct MainPlugin {
 #[derive(Debug, Params)]
 struct PluginParams {}
 
-struct SharedState {
-    pub gain: Arc<AtomicF32>,
-    pub duty_cycle: Arc<AtomicF32>,
-    pub wave_type: Arc<RwLock<WaveType>>,
-}
+struct SharedState {}
 impl SharedState {
     pub fn new() -> Self {
-        Self {
-            gain: Arc::new(AtomicF32::new(0.0)),
-            duty_cycle: Arc::new(AtomicF32::new(0.5)),
-            wave_type: Arc::new(RwLock::new(WaveType::Sine)),
-        }
+        Self {}
     }
 }
 
@@ -149,7 +140,7 @@ impl Plugin for MainPlugin {
     fn editor(&mut self, _async_executor: AsyncExecutor<Self>) -> Option<Self::Editor> {
         create_iced_editor(
             self.editor_state.clone(),
-            ui::PState::new(&self.shared_state),
+            ui::PState::new(),
             self.notifier.clone(),
             IcedNiceSettings::new().with_resize_hint(RESIZE_HINT),
             |editor_state, nice_ctx| {
@@ -174,43 +165,44 @@ impl Plugin for MainPlugin {
     ) -> ProcessStatus {
         let mut next_event = context.next_event();
 
-        for (sample_id, channel_samples) in buffer.iter_samples().enumerate() {
-            while let Some(event) = next_event {
-                if event.timing() > sample_id as u32 {
-                    break;
-                }
+        // for (sample_id, channel_samples) in buffer.iter_samples().enumerate() {
+        //     while let Some(event) = next_event {
+        //         if event.timing() > sample_id as u32 {
+        //             break;
+        //         }
 
-                match event {
-                    NoteEvent::NoteOn { key, velocity, .. } => {
-                        let key = key.number_or_middle_c();
-                        self.midi_keys[key as usize] = (midi_key_to_freq(key), velocity, 0.0);
-                    }
-                    NoteEvent::NoteOff { key, .. } => {
-                        self.midi_keys[key.number_or_middle_c() as usize] = Default::default();
-                    }
-                    NoteEvent::PolyPressure { key, pressure, .. } => {
-                        self.midi_keys[key.number_or_middle_c() as usize].1 = pressure;
-                    }
-                    _ => {}
-                }
-                next_event = context.next_event();
-            }
+        //         match event {
+        //             NoteEvent::NoteOn { key, velocity, .. } => {
+        //                 let key = key.number_or_middle_c();
+        //                 self.midi_keys[key as usize] = (midi_key_to_freq(key), velocity, 0.0);
+        //             }
+        //             NoteEvent::NoteOff { key, .. } => {
+        //                 self.midi_keys[key.number_or_middle_c() as usize] = Default::default();
+        //             }
+        //             NoteEvent::PolyPressure { key, pressure, .. } => {
+        //                 self.midi_keys[key.number_or_middle_c() as usize].1 = pressure;
+        //             }
+        //             _ => {}
+        //         }
+        //         next_event = context.next_event();
+        //     }
 
-            let gain = self.shared_state.gain.load(Ordering::Relaxed);
-            let duty_cycle = self.shared_state.duty_cycle.load(Ordering::Relaxed);
-            let wave_type = *self.shared_state.wave_type.read().unwrap();
-            let wave = match wave_type {
-                WaveType::Sine => self.calculate_sine(),
-                WaveType::Triangle => self.calculate_triangle(duty_cycle),
-                WaveType::Pulse => self.calculate_pulse(duty_cycle),
-            } * db_to_gain_fast(gain);
+        //     let gain = self.shared_state.gain.load(Ordering::Relaxed);
+        //     let duty_cycle = self.shared_state.duty_cycle.load(Ordering::Relaxed);
+        //     let wave_type = *self.shared_state.wave_type.read().unwrap();
+        //     let wave = match wave_type {
+        //         WaveType::Sine => self.calculate_sine(),
+        //         WaveType::Triangle => self.calculate_triangle(duty_cycle),
+        //         WaveType::Pulse => self.calculate_pulse(duty_cycle),
+        //     } * db_to_gain_fast(gain);
 
-            for sample in channel_samples {
-                *sample = wave;
-            }
-        }
+        //     for sample in channel_samples {
+        //         *sample = wave;
+        //     }
+        // }
 
-        ProcessStatus::KeepAlive
+        // ProcessStatus::KeepAlive
+        ProcessStatus::Normal
     }
 
     fn deactivate(&mut self) {}
