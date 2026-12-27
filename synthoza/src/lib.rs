@@ -1,14 +1,9 @@
 use nice_plug::editor::dpi::LogicalSize;
-use nice_plug::{
-    prelude::*,
-    util::{db_to_gain_fast, midi_key_to_freq},
-};
+use nice_plug::prelude::*;
 use nice_plug_iced::iced::{PollSubNotifier, Theme};
 use nice_plug_iced::{
     IcedEditor, IcedEditorState, IcedNiceSettings, application, create_iced_editor,
 };
-use std::sync::RwLock;
-use std::sync::atomic::Ordering;
 use std::{f32::consts, sync::Arc};
 
 mod ui;
